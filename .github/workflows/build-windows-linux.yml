@@ -1,0 +1,48 @@
+name: Build Windows and Linux installers
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        shell: bash
+        run: |
+          for i in 1 2 3; do npm ci && exit 0; echo "npm ci failed (try $i), retrying in 20s…"; sleep 20; done; exit 1
+      - name: Build Windows installer
+        if: matrix.os == 'windows-latest'
+        shell: bash
+        run: npx electron-builder --win --x64 --publish never
+      - name: Build Linux installers
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: npx electron-builder --linux --x64 --publish never
+      - name: Upload Windows installer
+        if: matrix.os == 'windows-latest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: rawcut-windows-x64
+          path: dist/*.exe
+          if-no-files-found: error
+      - name: Upload Linux installers
+        if: matrix.os == 'ubuntu-latest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: rawcut-linux-x64
+          path: |
+            dist/*.AppImage
+            dist/*.deb
+          if-no-files-found: error
