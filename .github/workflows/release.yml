@@ -31,6 +31,10 @@ jobs:
       matrix:
         os: [macos-latest, windows-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
+    # onnxruntime-node tries to download a CUDA GPU binary from a release URL that
+    # no longer exists (404). Skip it: the CPU runtime is what Rawcut's Whisper uses.
+    env:
+      npm_config_onnxruntime_node_install_cuda: skip
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
