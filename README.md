@@ -26,7 +26,7 @@ Grab the installer for your system from **[Releases](../../releases/latest)**:
 
 Everything you need is built in, including ffmpeg and speech-to-text, so there's nothing else to install.
 
-> **First launch on macOS:** the app isn't notarized by Apple yet, so right-click → **Open** → **Open**. To record the screen, allow Rawcut in *System Settings → Privacy & Security → Screen Recording*.
+> **First launch on macOS:** the app isn't notarized by Apple yet, so open it once, close the warning, then go to *System Settings → Privacy & Security* and click **Open Anyway**. To record the screen, allow Rawcut in *System Settings → Privacy & Security → Screen Recording*.
 > **Windows:** if SmartScreen appears, click *More info → Run anyway*.
 
 ### Or run it with Node (any OS)
