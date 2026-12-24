@@ -1,4 +1,4 @@
-// Rawcut front-end ("Studio Light"). No framework, no build step.
+// Rawcut front-end. No framework, no build step.
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 const view = $('#view');
@@ -11,6 +11,13 @@ const uid = () => 'u' + Math.random().toString(36).slice(2, 9);
 const clamp = (x, a, b) => Math.min(b, Math.max(a, x));
 const bytes = (n) => (n > 1e9 ? (n / 1e9).toFixed(1) + ' GB' : n > 1e6 ? Math.round(n / 1e6) + ' MB' : Math.round(n / 1e3) + ' KB');
 const NATIVE = window.webkit?.messageHandlers?.rawcut;
+const MAC = /Mac/.test(navigator.platform);
+const KEY = MAC ? { split: '⌘B', undo: '⌘Z', redo: '⇧⌘Z', rec: '⇧⌘R', del: '⌫' } : { split: 'Ctrl+B', undo: 'Ctrl+Z', redo: 'Ctrl+Shift+Z', rec: 'Ctrl+Shift+R', del: 'Del' };
+const HOW_MUCH = { subtle: 'Light', balanced: 'Normal', heavy: 'Heavy' };
+const howMuch = (now) => Object.entries(HOW_MUCH).map(([v, l]) => `<button type="button" data-v="${v}" class="${now === v ? 'on' : ''}">${l}</button>`).join('');
+const PARTS = [['removeSilence', 'Trim pauses'], ['captions', 'Captions'], ['zooms', 'Zooms'], ['broll', 'B-roll'], ['memes', 'Memes'], ['sfx', 'Sound effects'], ['music', 'Music']];
+const STATE = { rendered: 'Exported', planned: 'Ready to edit', analyzing: 'Not finished', uploaded: 'Not edited yet', failed: 'Edit failed' };
+const lengths = (p) => (p.duration ? fmtShort(p.duration) + (p.edited ? ' → ' + fmtShort(p.edited) : '') : '');
 
 async function api(url, opts = {}) {
   const r = await fetch(url, { ...opts, headers: { 'content-type': 'application/json', ...(opts.headers || {}) }, body: opts.body && typeof opts.body !== 'string' ? JSON.stringify(opts.body) : opts.body });
@@ -33,9 +40,9 @@ const svgFill = (d, s = 16) => `<svg width="${s}" height="${s}" viewBox="0 0 24 
 
 let CFG = null, STATUS = null;
 const PROVIDERS = {
-  claudecode: { name: 'Claude Code', sub: 'Your Claude plan, via the CLI' },
-  codex: { name: 'Codex CLI', sub: 'Your ChatGPT plan, via the CLI' },
-  ollama: { name: 'Ollama', sub: '100% local and free' },
+  claudecode: { name: 'Claude Code', sub: 'Uses your Claude plan' },
+  codex: { name: 'Codex', sub: 'Uses your ChatGPT plan' },
+  ollama: { name: 'Ollama', sub: 'Free, runs on this computer' },
   anthropic: { name: 'Anthropic API', sub: 'Your own API key' },
   openai: { name: 'OpenAI-compatible', sub: 'OpenAI, OpenRouter, Groq, LM Studio' },
   custom: { name: 'Custom command', sub: 'Gemini CLI or any tool' },
@@ -45,7 +52,8 @@ async function loadCfg() {
   STATUS = await api('/api/status').catch(() => null);
   const name = PROVIDERS[CFG.llm.provider]?.name || CFG.llm.provider;
   const ready = STATUS?.brainReady;
-  $('#brainBadge').innerHTML = `<span class="dot ${ready ? 'on' : ''}"></span>${esc(name)} ${ready ? 'connected' : '· set up'}`;
+  $('#brainBadge').textContent = ready ? `Edits with ${name}` : 'No AI set up yet';
+  $('#brainBadge').classList.toggle('off', !ready);
 }
 
 // ------------------------------------------------------------------ router
@@ -98,33 +106,32 @@ async function startProject(blob, name, ext, onStatus) {
 
 // ------------------------------------------------------------------ record
 const SOURCES = [
-  { k: 'monitor', native: 'display', name: 'Entire screen', sub: NATIVE ? 'Pick a display in the macOS picker' : 'Your whole display', icon: I.screen },
-  { k: 'window', native: 'window', name: 'One window', sub: 'Choose it in the picker', icon: I.window },
-  { k: NATIVE ? 'app' : 'browser', native: 'app', name: NATIVE ? 'One app' : 'A browser tab', sub: NATIVE ? 'All of its windows' : 'Just one tab', icon: I.app },
+  { k: 'monitor', native: 'display', name: 'Whole screen' },
+  { k: 'window', native: 'window', name: 'One window' },
+  { k: NATIVE ? 'app' : 'browser', native: 'app', name: NATIVE ? 'One app' : 'Browser tab' },
 ];
 let srcPick = 'monitor';
 
 function recordView() {
   view.innerHTML = `<div class="rec">
     <section class="rec-main">
+      <h1 class="sr">Record</h1>
       <div id="setupSlot"></div>
-      <div><h1>New recording</h1><p class="muted" style="margin:6px 0 0">Pick a source. When you stop, your editor watches the whole take before it cuts anything.</p></div>
-      <div class="sources" role="radiogroup" aria-label="What to record">
-        ${SOURCES.map((s) => `<button class="source ${s.k === srcPick ? 'on' : ''}" role="radio" aria-checked="${s.k === srcPick}" data-src="${s.k}">${svg(s.icon, 22)}<b>${s.name}</b><small>${s.sub}</small></button>`).join('')}
-      </div>
-      <div class="stage" id="stage"><span class="tc" id="timer">00:00:00</span><span class="hint" id="stageHint">${NATIVE ? 'PRESS START, THEN PICK WHAT TO SHARE' : 'YOUR SCREEN SHOWS HERE WHILE YOU RECORD'}<br><br>OR DROP A VIDEO FILE HERE TO EDIT IT</span><div class="drophint">Drop to edit this video</div></div>
+      <div class="stage" id="stage"><span class="tc" id="timer">00:00:00</span><span class="hint" id="stageHint"><b>Nothing recorded yet</b>${NATIVE ? 'Press Record, then pick what to share.' : 'Your screen shows up here while you record.'}<br>Already have a video? Drop it here.</span><div class="drophint">Drop to edit this video</div></div>
       <div id="post"></div>
       <div class="recbar">
-        <label class="pill"><input type="checkbox" id="optMic" checked> Microphone <span class="muted" id="micName" style="font-size:13px"></span>${NATIVE ? '' : '<span class="meter" aria-hidden="true"><i id="micLvl"></i></span>'}</label>
-        <label class="pill"><input type="checkbox" id="optSys" checked> Computer sound</label>
-        <span class="muted" id="recStatus" style="font-size:13px"></span>
-        <label class="upbtn"><input type="file" id="fileIn2" accept="video/*,.mov,.mkv" class="sr">${svg(I.upload)} Upload a video</label>
-        <button class="dark recbtn" id="recBtn"><span class="rd"></span><span id="recLabel">Start recording</span><span class="mono faint" style="font-size:12px">⌘⇧R</span></button>
+        <button class="recbtn" id="recBtn" title="${KEY.rec}"><span class="rd"></span><span id="recLabel">Record</span></button>
+        <div class="seg" role="radiogroup" aria-label="What to record">
+          ${SOURCES.map((s) => `<button class="${s.k === srcPick ? 'on' : ''}" role="radio" aria-checked="${s.k === srcPick}" data-src="${s.k}">${s.name}</button>`).join('')}
+        </div>
+        <label class="chk"><input type="checkbox" id="optMic" checked> Microphone${NATIVE ? '' : '<span class="meter" aria-hidden="true"><i id="micLvl"></i></span>'}<span class="muted" id="micName"></span></label>
+        <label class="chk"><input type="checkbox" id="optSys" checked> Computer sound</label>
+        <span class="muted" id="recStatus" role="status"></span>
+        <label class="upbtn" style="margin-left:auto"><input type="file" id="fileIn" accept="video/*,.mov,.mkv" class="sr">Open a video…</label>
       </div>
     </section>
     <aside class="rec-side">
-      <div class="row" style="justify-content:space-between"><span class="eyebrow">Recent</span>
-        <label style="font-size:13px;font-weight:500;color:var(--accent-text);cursor:pointer">Import video<input type="file" id="fileIn" accept="video/*,.mov,.mkv" class="sr"></label></div>
+      <h2>Recent</h2>
       <div id="recentList" class="muted">Loading…</div>
     </aside>
   </div>`;
@@ -133,17 +140,17 @@ function recordView() {
 
   if (STATUS && !STATUS.brainReady) {
     const found = [STATUS.claude && 'Claude Code', STATUS.codex && 'Codex', STATUS.ollama?.length && 'Ollama'].filter(Boolean);
-    $('#setupSlot').innerHTML = `<div class="card setup"><b>One step before your first edit: connect an AI.</b>
-      <span class="muted">${found.length ? `Found on this computer: ${found.join(', ')}.` : 'Use Claude Code or Codex (your existing plan), Ollama (free, local), or any API key.'}</span>
-      <a href="#/settings" style="margin-left:auto"><button class="primary">Set up</button></a></div>`;
+    $('#setupSlot').innerHTML = `<div class="setup"><b>Rawcut needs an AI to edit with.</b>
+      <span>${found.length ? `You already have ${found.join(' and ')}.` : 'Claude Code, Codex, Ollama (free) or an API key all work.'}</span>
+      <a href="#/settings" style="margin-left:auto"><button class="primary">Choose one</button></a></div>`;
   }
   $$('[data-src]').forEach((b) => (b.onclick = () => { srcPick = b.dataset.src; $$('[data-src]').forEach((x) => { x.classList.toggle('on', x === b); x.setAttribute('aria-checked', x === b); }); }));
 
   api('/api/projects').then((list) => {
     $('#recentList').classList.remove('muted');
     $('#recentList').innerHTML = list.length ? list.slice(0, 6).map((p) => `<a class="recent" href="#/p/${p.id}">${p.thumb ? `<img class="thumb" src="${p.thumb}" alt="">` : '<span class="thumb"></span>'}
-      <span style="display:flex;flex-direction:column;gap:3px;min-width:0"><span class="t">${esc(p.name)}</span><span class="m">${p.duration ? fmtShort(p.duration) : ''}${p.edited ? ' → ' + fmtShort(p.edited) + ' · edited' : ' · ' + esc(p.status)}</span></span></a>`).join('')
-      : '<p class="muted" style="margin:0">Your recordings show up here.</p>';
+      <span style="display:flex;flex-direction:column;min-width:0"><span class="t">${esc(p.name)}</span><span class="m">${[lengths(p), STATE[p.status]].filter(Boolean).join(', ')}</span></span></a>`).join('')
+      : '<p class="muted" style="margin:0">Nothing here yet.</p>';
   }).catch(() => { });
 
   // mic level meter (browser only)
@@ -167,7 +174,7 @@ function recordView() {
   let rec = null, chunks = [], streams = [], t0 = 0, tick = null, ac = null, ext = 'webm';
   const startTimer = () => { t0 = Date.now(); $('#timer').classList.add('live'); tick = setInterval(() => { const s = Math.floor((Date.now() - t0) / 1000); $('#timer').textContent = `${String(Math.floor(s / 3600)).padStart(2, '0')}:${String(Math.floor(s / 60) % 60).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`; }, 250); };
   const stopTimer = () => { clearInterval(tick); $('#timer')?.classList.remove('live'); };
-  const setRecording = (on) => { btn.classList.toggle('on', on); $('#recLabel').textContent = on ? 'Stop recording' : 'Start recording'; };
+  const setRecording = (on) => { btn.classList.toggle('on', on); $('#recLabel').textContent = on ? 'Stop' : 'Record'; };
 
   async function start() {
     try {
@@ -201,7 +208,7 @@ function recordView() {
     const v = document.createElement('video'); v.src = url; v.controls = true; stage.appendChild(v);
     setStatus(`Recorded ${$('#timer').textContent}`);
     $('#post').innerHTML = `<div class="row"><label class="grow field"><span class="sr">Name</span><input type="text" id="recName" value="Screen recording ${esc(new Date().toLocaleString())}"></label>
-      <a href="${url}" download="recording.${ext}"><button>Save raw file</button></a><button class="primary" id="goEdit">Edit with AI</button></div>`;
+      <a href="${url}" download="recording.${ext}"><button>Save raw file</button></a><button class="primary" id="goEdit">Edit this</button></div>`;
     $('#goEdit').onclick = async () => { $('#goEdit').disabled = true; try { await startProject(blob, $('#recName').value, ext, setStatus); } catch (e) { toast(e.message); $('#goEdit').disabled = false; } };
     rec = null;
   }
@@ -211,9 +218,9 @@ function recordView() {
   if (NATIVE) {
     window.rawcutNative = (ev) => {
       if (ev.event === 'picking') setStatus('Pick what to record in the macOS picker…');
-      if (ev.event === 'recording') { nstate = 'recording'; setRecording(true); startTimer(); setStatus(''); const h = $('#stageHint'); if (h) h.textContent = 'RECORDING · THE MENU BAR SHOWS WHAT IS SHARED'; }
+      if (ev.event === 'recording') { nstate = 'recording'; setRecording(true); startTimer(); setStatus(''); const h = $('#stageHint'); if (h) h.textContent = 'Recording. The menu bar shows what is being shared.'; }
       if (ev.event === 'saving') setStatus('Saving…');
-      if (ev.event === 'uploading') { stopTimer(); setRecording(false); setStatus('Handing it to your editor…'); }
+      if (ev.event === 'uploading') { stopTimer(); setRecording(false); setStatus('Opening the editor…'); }
       if (ev.event === 'cancelled') { nstate = 'idle'; setStatus(''); }
       if (ev.event === 'error') { nstate = 'idle'; stopTimer(); setRecording(false); setStatus(ev.message); toast(ev.message); }
       if (ev.event === 'done') { nstate = 'idle'; location.hash = `#/p/${ev.id}`; }
@@ -228,25 +235,23 @@ function recordView() {
   btn.onclick = toggle;
   const onKey = (e) => { if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'r') { e.preventDefault(); toggle(); } };
   document.addEventListener('keydown', onKey);
-  for (const inp of ['#fileIn', '#fileIn2']) $(inp).onchange = (e) => importFile(e.target.files[0], setStatus);
+  $('#fileIn').onchange = (e) => importFile(e.target.files[0], setStatus);
   dropZone($('.rec'), (f) => { if (!rec) importFile(f, setStatus); }, (over) => stage.classList.toggle('dropping', over));
   cleanup = () => { document.removeEventListener('keydown', onKey); if (!NATIVE) stop(); stopTimer(); stopMeter(); };
 }
 
 // ------------------------------------------------------------------ projects
 async function projectsView() {
-  view.innerHTML = `<div class="page" id="ppage"><div class="row"><h1 class="grow">Projects</h1><span class="muted" id="pstat" style="font-size:13px"></span><label class="upbtn" style="height:36px"><input type="file" id="pIn" accept="video/*,.mov,.mkv" class="sr">${svg(I.upload)} Upload a video</label><a href="#/record"><button class="dark"><span style="width:10px;height:10px;border-radius:50%;background:var(--rec)"></span>New recording</button></a></div><div id="plist"></div></div>`;
+  view.innerHTML = `<div class="page" id="ppage"><div class="row"><h1 class="grow">Projects</h1><span class="muted" id="pstat"></span><label class="upbtn"><input type="file" id="pIn" accept="video/*,.mov,.mkv" class="sr">Open a video…</label><a href="#/record"><button class="primary">New recording</button></a></div><div id="plist"></div></div>`;
   const setS = (t) => { $('#pstat').textContent = t; };
   $('#pIn').onchange = (e) => importFile(e.target.files[0], setS);
   dropZone($('#ppage'), (f) => importFile(f, setS), (over) => $('#ppage').classList.toggle('dropping', over));
   const list = await api('/api/projects');
   $('#plist').innerHTML = list.length ? `<div class="pgrid">${list.map((p) => `
-    <a class="card pcard" href="#/p/${p.id}">
+    <a class="pcard" href="#/p/${p.id}">
       ${p.thumb ? `<img class="img" src="${p.thumb}" alt="">` : '<div class="img"></div>'}
-      <div class="meta"><b>${esc(p.name)}</b>
-        <div class="row" style="gap:8px"><span class="tag ${p.status === 'rendered' ? 'ok' : ''}">${esc({ rendered: 'Exported', planned: 'Edit ready', analyzing: 'Watching…', uploaded: 'Recorded' }[p.status] || p.status)}</span>
-        <span class="mono muted" style="font-size:12px">${p.duration ? fmtShort(p.duration) : ''}${p.edited ? ' → ' + fmtShort(p.edited) : ''} · ${new Date(p.created).toLocaleDateString()}</span></div></div>
-    </a>`).join('')}</div>` : '<div class="card empty" style="margin-top:20px">No projects yet. <a href="#/record">Record something</a>, or drop a video file here.</div>';
+      <div class="meta"><b>${esc(p.name)}</b><span class="${p.status === 'failed' ? 'bad' : ''}">${[lengths(p), STATE[p.status]].filter(Boolean).join(', ')}</span><span>${new Date(p.created).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })}</span></div>
+    </a>`).join('')}</div>` : '<div class="empty">No projects yet. <a href="#/record">Record something</a> or drop a video here.</div>';
 }
 
 // ------------------------------------------------------------------ editor
@@ -285,8 +290,8 @@ async function editorView(id) {
       <a href="#/projects" aria-label="Back to projects" class="muted" style="display:flex">${svg(I.back, 18)}</a>
       <div class="ttl"><b id="pTitle"></b><span id="pSub"></span></div>
       <div class="acts">
-        <div class="seg" id="intensity" role="group" aria-label="How much editing">${['subtle', 'balanced', 'heavy'].map((x) => `<button data-v="${x}">${x[0].toUpperCase() + x.slice(1)}</button>`).join('')}</div>
-        <button id="replan" title="Ask the AI to plan the edit again with this style">Re-plan</button>
+        <div class="seg" id="intensity" role="group" aria-label="How much editing">${howMuch(style.intensity)}</div>
+        <button id="replan" title="Throw this edit away and make a new one with these settings">Redo edit</button>
         <a id="dl" hidden><button>Download</button></a>
         <button class="primary" id="exportBtn">Export</button>
         <button class="ghost icon" id="delP" title="Delete project" aria-label="Delete project">${svg(I.trash, 16)}</button>
@@ -297,7 +302,7 @@ async function editorView(id) {
       <section class="ed-video">
         <div class="screen" id="screen"><div class="frame" id="frame"><video id="vid" playsinline preload="auto"></video><div id="ovl"></div></div></div>
         <div class="transport">
-          <button class="dark icon" id="play" aria-label="Play">${svgFill(I.play)}</button>
+          <button class="primary icon" id="play" aria-label="Play">${svgFill(I.play)}</button>
           <span class="tc" id="tc"></span>
           <span class="note" id="viewNote"></span>
           <div class="seg" id="viewSeg" role="group" aria-label="What to watch" style="margin-left:auto">
@@ -309,31 +314,25 @@ async function editorView(id) {
         <div class="tabs" role="tablist" id="sideTabs"></div>
         <div class="scroll" id="sideBody"></div>
       </aside>
-      <aside class="panel chatp" aria-label="Chat with your editor">
-        <div class="chat-head"><b>Ask the editor</b><span class="muted" style="margin-left:auto;font-size:12px;display:flex;gap:6px;align-items:center"><span class="dot ${STATUS?.brainReady ? 'on' : ''}"></span>${esc(PROVIDERS[CFG.llm.provider]?.name || '')}</span></div>
+      <aside class="panel" aria-label="Ask for changes">
+        <div class="chat-head"><h3>Ask for changes</h3></div>
         <div class="msgs" id="msgs" aria-live="polite"></div>
         <div class="chat-in">
-          <div class="chips">${CHIPS.map((c) => `<button data-chip="${esc(c)}">${esc(c)}</button>`).join('')}</div>
-          <form class="composer" id="chatForm"><label class="sr" for="ask">Message the editor</label>
-            <textarea id="ask" rows="2" placeholder="Ask for a change, e.g. “b-roll of Tokyo at 0:42”"></textarea>
-            <button class="primary icon" type="submit" aria-label="Send">${svg(I.send, 16, 'stroke-width="2.2"')}</button></form>
+          <div class="tries">${CHIPS.map((c) => `<button type="button" data-chip="${esc(c)}">${esc(c)}</button>`).join('')}</div>
+          <form class="composer" id="chatForm"><label class="sr" for="ask">What should change?</label>
+            <textarea id="ask" rows="2" placeholder="Show Tokyo at 0:42"></textarea>
+            <button class="primary" type="submit">Send</button></form>
         </div>
       </aside>
     </div>
     <section class="tl" aria-label="Timeline">
       <div class="tl-left">
         <div class="tools" role="toolbar" aria-label="Editing tools">
-          <button class="on" data-tool="select" title="Select and drag clips (V)">${svg(I.select)} Select <kbd>V</kbd></button>
-          <button data-tool="split" title="Split at the playhead (⌘B)">${svg(I.split)} Split <kbd>⌘B</kbd></button>
-          <button data-tool="delete" title="Delete the selection (⌫)">${svg(I.trash)} Delete <kbd>⌫</kbd></button>
-          <button data-tool="text" title="Add a text title (T)">${svg(I.text)} Text <kbd>T</kbd></button>
-          <button data-tool="media" title="Add your own image, video or sound (M)">${svg(I.plus)} Media <kbd>M</kbd></button>
-          <button data-tool="undo" title="Undo (⌘Z)">${svg(I.undo)} Undo</button>
-          <button data-tool="redo" title="Redo (⇧⌘Z)">${svg(I.redo)} Redo</button>
+          ${[['split', 'Split', `Split at the playhead (${KEY.split})`], ['delete', 'Delete', `Delete the selection (${KEY.del})`, 'trash'], ['text', 'Add text', 'Add a title (T)'], ['media', 'Add media', 'Add your own image, video or sound (M)', 'plus'], ['undo', 'Undo', `Undo (${KEY.undo})`], ['redo', 'Redo', `Redo (${KEY.redo})`]].map(([k, l, tip, ic]) => `<button data-tool="${k}" title="${tip}" aria-label="${l}">${svg(I[ic || k])}<span class="lbl">${l}</span></button>`).join('')}
           <span class="sep" aria-hidden="true"></span>
           <label class="chk"><input type="checkbox" id="snap" checked> Snap to words</label>
-          <label class="chk" title="When on, the AI keeps anything you changed by hand when it re-plans or revises"><input type="checkbox" id="protect"> Protect my edits</label>
-          <label class="row" style="margin-left:auto;gap:8px;font-size:13px;color:var(--mute)">Zoom <input type="range" id="tlZoom" min="1" max="12" step="0.5" value="1" style="width:110px"></label>
+          <label class="chk" title="Anything you changed by hand stays when the edit is redone"><input type="checkbox" id="protect"> Keep my edits</label>
+          <label class="row" style="margin-left:auto;gap:8px;flex-wrap:nowrap">Zoom <input type="range" id="tlZoom" min="1" max="12" step="0.5" value="1" style="width:110px"></label>
         </div>
         <div class="tl-body"><div class="tl-names" id="tlNames"></div><div class="tl-scroll" id="tlScroll"><div class="tl-inner" id="tlInner"></div></div></div>
       </div>
@@ -381,7 +380,7 @@ async function editorView(id) {
   function paintHead() {
     $('#pTitle').textContent = P.understanding?.title || P.name;
     const n = plan ? ['zooms', 'broll', 'memes', 'sfx', 'texts'].reduce((a, k) => a + all(k).filter(on).length, 0) + cutsOn().length : 0;
-    $('#pSub').textContent = D() ? `${fmt(D())} raw → ${fmt(D() - removed())} edited${plan ? ` · ${n} edits` : ''}` : 'Preparing…';
+    $('#pSub').textContent = D() ? `${fmtShort(D())} cut to ${fmtShort(D() - removed())}${plan ? `, ${n} edit${n === 1 ? '' : 's'}` : ''}` : '';
     $$('#intensity button').forEach((b) => b.classList.toggle('on', b.dataset.v === style.intensity));
     const busy = P.job?.status === 'running';
     $('#exportBtn').disabled = !plan || busy; $('#replan').disabled = !P.understanding || busy;
@@ -393,10 +392,13 @@ async function editorView(id) {
     const j = P.job, el = $('#job');
     if (!j || j.status === 'done') { el.innerHTML = ''; return; }
     const running = j.status === 'running';
+    const sp = j.stepProgress, spent = (Date.now() - (j.stepStarted || Date.now())) / 1000;
+    const left = sp > 0.04 && sp < 1 && spent > 4 ? (spent / sp) * (1 - sp) : 0;
+    const how = [sp != null ? `${Math.round(sp * 100)}%` : '', left ? (left < 60 ? 'less than a minute left' : `about ${Math.round(left / 60)} min left`) : ''].filter(Boolean).join(', ');
     el.innerHTML = `<div class="job ${running ? '' : 'err'}">
-      <div class="row" style="gap:12px">${running ? `<b>${esc(j.step || 'Working')}…</b><span class="muted">${Math.round((j.progress || 0) * 100)}%</span>` : `<b class="bad">Something went wrong</b><span class="grow">${esc(j.error || '')}</span>`}
+      <div class="row" style="gap:12px">${running ? `<b>${esc(j.step || 'Starting')}</b><span class="muted">${how}</span>` : `<b class="bad">${j.kind === 'render' ? 'Export failed' : 'Edit failed'}</b><span class="grow">${esc(j.error || '')}</span>`}
         <span style="margin-left:auto" class="row">${!running && j.kind === 'analyze' ? '<button class="sm" id="retry">Try again</button><a href="#/settings"><button class="sm">Settings</button></a>' : ''}
-        <button class="ghost sm" id="jobLog">${jobOpen ? 'Hide details' : 'Details'}</button>${!running ? '<button class="ghost sm" id="jobX">Dismiss</button>' : ''}</span></div>
+        <button class="ghost sm" id="jobLog">${jobOpen ? 'Hide log' : 'Show log'}</button>${!running ? '<button class="ghost sm" id="jobX">Dismiss</button>' : ''}</span></div>
       ${running ? `<div class="bar"><i style="width:${Math.round((j.progress || 0) * 100)}%"></i></div>` : ''}
       ${jobOpen ? `<div class="log" id="jlog">${esc((j.log || []).map((l) => l.m).join('\n'))}</div>` : ''}</div>`;
     $('#jobLog').onclick = () => { jobOpen = !jobOpen; paintJob(); };
@@ -412,7 +414,7 @@ async function editorView(id) {
     $$('#viewSeg button').forEach((b) => b.classList.toggle('on', b.dataset.m === mode));
     const want = mode === 'export' ? `/files/${id}/${last.file}?v=${last.created}` : P.duration ? `/files/${id}/source.mp4` : `/files/${id}/${P.raw}`;
     if (vid.getAttribute('src') !== want) { const t = mode === 'export' ? 0 : vid.currentTime; vid.src = want; vid.addEventListener('loadedmetadata', () => { if (mode !== 'export') vid.currentTime = t; }, { once: true }); }
-    $('#viewNote').textContent = mode === 'edit' ? 'Live preview · Export bakes in media and captions' : mode === 'export' ? 'Your last export' : 'Untouched recording';
+    $('#viewNote').textContent = mode === 'edit' ? 'Rough preview' : mode === 'export' ? '' : 'No edits applied';
     if (P.width && P.height) frame.style.setProperty('--ar', `${P.width}/${P.height}`);
     updatePreview();
   }
@@ -483,44 +485,43 @@ async function editorView(id) {
   // ---------- side panel: understanding / edits / style
   function paintSide() {
     const nEdits = plan ? ['cuts', 'zooms', 'broll', 'memes', 'sfx', 'texts'].reduce((a, k) => a + all(k).filter((x) => !x.auto).length, 0) + (all('cuts').some((c) => c.auto) ? 1 : 0) : 0;
-    $('#sideTabs').innerHTML = [['understand', 'Understanding'], ['edits', `Edits <span class="count">${nEdits}</span>`], ['style', 'Style']]
+    $('#sideTabs').innerHTML = [['understand', 'Summary'], ['edits', `Edits <span class="count">${nEdits}</span>`], ['style', 'Style']]
       .map(([k, l]) => `<button role="tab" aria-selected="${sideTab === k}" class="${sideTab === k ? 'on' : ''}" data-tab="${k}">${l}</button>`).join('');
     $$('#sideTabs [data-tab]').forEach((b) => (b.onclick = () => { sideTab = b.dataset.tab; paintSide(); }));
     const el = $('#sideBody');
     if (sideTab === 'understand') {
       const U = P.understanding;
-      el.innerHTML = !U ? `<div class="und"><p class="muted">Your editor watches and listens to the whole recording before it edits. What it understood shows up here.</p></div>` : `<div class="und">
+      el.innerHTML = !U ? `<div class="und"><p class="muted">A summary of your video shows up here once it has been watched.</p></div>` : `<div class="und">
         <p>${esc(U.summary)}</p>
-        <div class="tags">${[U.video_type, U.tone, U.audience].filter(Boolean).map((x) => `<span class="tag">${esc(x)}</span>`).join('')}</div>
-        ${plan?.notes ? `<p class="muted" style="font-size:13px"><b style="color:var(--text);font-weight:600">Editor's approach:</b> ${esc(plan.notes)}</p>` : ''}
-        ${(U.sections || []).length ? `<div><span class="eyebrow">Sections</span><div class="secs">${U.sections.map((s) => `<div class="sec" data-seek="${s.start}"><span class="mono">${fmtShort(s.start)}–${fmtShort(s.end)}</span><span><b style="font-weight:600">${esc(s.label)}</b> <span class="muted">${esc(s.on_screen || '')}</span></span></div>`).join('')}</div></div>` : ''}
-        ${(U.key_moments || []).length ? `<div><span class="eyebrow">Must-see moments</span><p class="muted" style="font-size:13px;margin-top:6px">Kept clear of full-screen overlays: ${U.key_moments.map((k) => `<a href="#" data-seek="${k.t}">${fmtShort(k.t)}</a> ${esc(k.what)}`).join(' · ')}</p></div>` : ''}
+        ${plan?.notes ? `<div><h3>The plan</h3><p class="muted">${esc(plan.notes)}</p></div>` : ''}
+        ${(U.sections || []).length ? `<div><h3>Sections</h3><div class="secs">${U.sections.map((s) => `<div class="sec" data-seek="${s.start}"><span class="mono">${fmtShort(s.start)}–${fmtShort(s.end)}</span><span><b style="font-weight:600">${esc(s.label)}</b> <span class="muted">${esc(s.on_screen || '')}</span></span></div>`).join('')}</div></div>` : ''}
+        ${(U.key_moments || []).length ? `<div><h3>Never covered up</h3><p class="muted">${U.key_moments.map((k) => `<a href="#" data-seek="${k.t}">${fmtShort(k.t)}</a> ${esc(k.what)}`).join('<br>')}</p></div>` : ''}
         ${(P.frames || []).length ? `<div class="frames">${P.frames.map((f) => `<img src="/files/${id}/${f.file}" data-seek="${f.t}" alt="Frame at ${fmtShort(f.t)}" loading="lazy">`).join('')}</div>` : ''}
       </div>`;
       $$('[data-seek]', el).forEach((x) => (x.onclick = (e) => { e.preventDefault(); seek(+x.dataset.seek); }));
     } else if (sideTab === 'style') {
       el.innerHTML = `<div class="und">
-        <div class="field"><span>How much editing</span><div class="seg" id="sideInt">${['subtle', 'balanced', 'heavy'].map((x) => `<button data-v="${x}" class="${style.intensity === x ? 'on' : ''}">${x[0].toUpperCase() + x.slice(1)}</button>`).join('')}</div></div>
-        <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:2px 10px">${[['removeSilence', 'Trim pauses'], ['captions', 'Captions'], ['zooms', 'Zooms'], ['broll', 'B-roll'], ['memes', 'Memes'], ['sfx', 'Sound effects'], ['music', 'Background music']].map(([k, l]) => `<label class="chk"><input type="checkbox" data-style="${k}" ${style[k] !== false && style[k] ? 'checked' : ''}> ${l}</label>`).join('')}</div>
-        <label class="field"><span>Notes for your editor</span><textarea id="notes" rows="3" placeholder="e.g. keep it professional, no memes in the first minute">${esc(style.notes || '')}</textarea></label>
-        <button class="primary" id="sideReplan" ${!P.understanding ? 'disabled' : ''}>Re-plan with this style</button>
-        <p class="hint" style="margin:0">Captions apply right away. Everything else needs a re-plan.</p></div>`;
+        <div class="field"><span>How much editing</span><div class="seg" id="sideInt">${howMuch(style.intensity)}</div></div>
+        <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:2px 10px">${PARTS.map(([k, l]) => `<label class="chk"><input type="checkbox" data-style="${k}" ${style[k] !== false && style[k] ? 'checked' : ''}> ${l}</label>`).join('')}</div>
+        <label class="field"><span>Anything it should know?</span><textarea id="notes" rows="3" placeholder="e.g. keep it professional, no memes in the first minute">${esc(style.notes || '')}</textarea></label>
+        <button class="primary" id="sideReplan" ${!P.understanding ? 'disabled' : ''}>Redo edit</button>
+        <p class="hint" style="margin:0">Captions change right away. The rest needs a redo.</p></div>`;
       $$('#sideInt button').forEach((b) => (b.onclick = () => { style.intensity = b.dataset.v; paintSide(); paintHead(); }));
       $$('[data-style]', el).forEach((c) => (c.onchange = () => { style[c.dataset.style] = c.checked; if (c.dataset.style === 'captions') { savePlan(); paintTimeline(); updatePreview(); } }));
       $('#notes').oninput = (e) => { style.notes = e.target.value; };
       $('#sideReplan').onclick = replan;
     } else {
-      if (!plan) { el.innerHTML = `<div class="und"><p class="muted">The edit shows up here once your editor has watched the video.</p></div>`; return; }
+      if (!plan) { el.innerHTML = `<div class="und"><p class="muted">Edits show up here when they're ready.</p></div>`; return; }
       const rows = [];
       const autos = all('cuts').filter((c) => c.auto);
       if (autos.length) rows.push({ t: autos[0].start, pauses: true, n: autos.length, secs: autos.reduce((a, c) => a + c.end - c.start, 0), on: autos.some(on) });
       for (const k of ['cuts', 'zooms', 'broll', 'memes', 'texts', 'sfx']) for (const it of all(k)) if (!it.auto) rows.push({ k, it, t: it.start ?? it.t });
       rows.sort((a, b) => a.t - b.t);
       el.innerHTML = rows.map((r) => r.pauses
-        ? `<div class="edit ${r.on ? '' : 'off'}" data-pauses><span class="t">${fmtShort(r.t)}</span><span class="b"><span><span class="k k-cuts">Pauses</span><span style="font-weight:500">${r.n} silences trimmed</span></span><span class="why">${r.secs.toFixed(1)} s of dead air, word boundaries kept.</span></span><input type="checkbox" aria-label="Use this edit" data-tog ${r.on ? 'checked' : ''}></div>`
-        : `<div class="edit ${on(r.it) ? '' : 'off'} ${sel?.id === r.it.id ? 'sel' : ''}" data-k="${r.k}" data-id="${r.it.id}"><span class="t">${fmtShort(r.t)}</span><span class="b"><span><span class="k k-${r.k}">${kindLabel(r.k, r.it)}</span><span style="font-weight:500">${esc(titleOf(r.k, r.it))}</span></span>
-            <span class="why">${esc(r.it.reason || (r.it.manual ? 'Added by you' : ''))}${r.it.asset ? ` <span class="faint">· ${esc(r.it.asset.provider)}</span>` : (['broll', 'memes', 'sfx'].includes(r.k) ? ' <span class="bad">· no media found</span>' : '')}</span></span>
-            <input type="checkbox" aria-label="Use this edit" data-tog ${on(r.it) ? 'checked' : ''}></div>`).join('') || '<div class="und"><p class="muted">No edits. Ask the editor for some, or add your own on the timeline.</p></div>';
+        ? `<div class="edit kc-cuts ${r.on ? '' : 'off'}" data-pauses><span class="t">${fmtShort(r.t)}</span><span class="b"><span class="n">${r.n} pause${r.n === 1 ? '' : 's'} trimmed</span><span class="why">${r.secs.toFixed(1)} s shorter</span></span><input type="checkbox" aria-label="Use this edit" data-tog ${r.on ? 'checked' : ''}></div>`
+        : `<div class="edit kc-${r.k} ${on(r.it) ? '' : 'off'} ${sel?.id === r.it.id ? 'sel' : ''}" data-k="${r.k}" data-id="${r.it.id}"><span class="t">${fmtShort(r.t)}</span><span class="b"><span class="n">${esc(titleOf(r.k, r.it))}${['zooms', 'cuts'].includes(r.k) ? '' : ` <span class="k">${kindLabel(r.k, r.it)}</span>`}</span>
+            <span class="why">${esc(r.it.reason || (r.it.manual ? 'Added by you' : ''))}${r.it.asset ? ` <span class="faint">(${esc(r.it.asset.provider)})</span>` : (['broll', 'memes', 'sfx'].includes(r.k) ? ' <span class="bad">Nothing found for this one.</span>' : '')}</span></span>
+            <input type="checkbox" aria-label="Use this edit" data-tog ${on(r.it) ? 'checked' : ''}></div>`).join('') || '<div class="und"><p class="muted">No edits yet. Ask for some, or add your own on the timeline.</p></div>';
     }
   }
   $('#sideBody').addEventListener('click', (e) => {
@@ -541,14 +542,14 @@ async function editorView(id) {
   function paintChat() {
     const msgs = P.chat || [], busy = P.job?.status === 'running' && P.job.kind === 'revise';
     const lastAi = msgs.map((m) => m.role).lastIndexOf('ai');
-    $('#msgs').innerHTML = (msgs.length ? '' : `<p class="muted" style="margin:0;font-size:13px">${plan ? 'Tell your editor what to change. It knows the whole video, so you can say things like “zoom in when I open the terminal”.' : 'You can chat once the first edit is ready.'}</p>`)
+    $('#msgs').innerHTML = (msgs.length ? '' : `<p class="muted" style="margin:0">${plan ? 'Say what you want different, like “zoom in when I open the terminal”.' : 'You can ask for changes once the first edit is ready.'}</p>`)
       + msgs.map((m, i) => m.role === 'user' ? `<div class="msg user">${esc(m.text)}</div>`
-        : `<div class="msg ai"><span>${esc(m.text)}</span>${i === lastAi && chatUndo ? '<div class="chg"><span class="grow">Updated the edit</span><button class="ghost sm" id="chatUndo" style="color:var(--accent-text);font-weight:600">Undo</button></div>' : ''}</div>`).join('')
-      + (busy ? `<div class="typing"><i></i><i></i><i></i>${esc(P.job.step || 'Thinking')}…</div>` : '');
+        : `<div class="msg ai">${esc(m.text)}${i === lastAi && chatUndo ? '<button class="sm" id="chatUndo">Undo this change</button>' : ''}</div>`).join('')
+      + (busy ? `<div class="msg ai">${esc(P.job.step || 'Starting')}…</div>` : '');
     $('#chatUndo') && ($('#chatUndo').onclick = () => { commit(); plan = JSON.parse(chatUndo); chatUndo = null; norm(); changed(); paintChat(); paintInspector(); toast('Change undone'); });
     const m = $('#msgs'); m.scrollTop = m.scrollHeight;
     const dis = !plan || P.job?.status === 'running';
-    $('#ask').disabled = dis; $$('#chatForm button, .chips button').forEach((b) => (b.disabled = dis));
+    $('#ask').disabled = dis; $$('#chatForm button, .tries button').forEach((b) => (b.disabled = dis));
   }
   const sendChat = (text) => { text = text.trim(); if (!text || !plan) return; chatUndo = snapshot(); (P.chat ||= []).push({ role: 'user', text }); $('#ask').value = ''; runJob(`/api/projects/${id}/revise`, { instruction: text, plan, style }); paintChat(); };
   $('#chatForm').onsubmit = (e) => { e.preventDefault(); sendChat($('#ask').value); };
@@ -570,13 +571,13 @@ async function editorView(id) {
         : `<div class="blk pt ${cls} ${on(it) ? '' : 'off'} ${isSel ? 'sel' : ''}" data-k="${k}" data-id="${it.id}" style="left:calc(${pct(it.t)}% - 4px)" title="${esc(label)}"></div>`;
     };
     const lanes = {
-      video: segments().map(([s, e], i) => `<div class="blk b-seg ${sel?.k === 'seg' && Math.abs(sel.s - s) < 0.01 ? 'sel' : ''}" data-k="seg" data-s="${s}" data-e="${e}" style="left:${pct(s)}%;width:${pct(e - s)}%;cursor:pointer" title="${fmt(s)}–${fmt(e)}">${i === 0 && pct(e - s) > 6 ? 'Recording' : ''}</div>`).join('')
+      video: segments().map(([s, e], i) => `<div class="blk b-seg ${sel?.k === 'seg' && Math.abs(sel.s - s) < 0.01 ? 'sel' : ''}" data-k="seg" data-s="${s}" data-e="${e}" style="left:${pct(s)}%;width:${pct(e - s)}%;cursor:pointer" title="${fmt(s)}–${fmt(e)}"></div>`).join('')
         + all('cuts').map((c) => blk('cuts', c, 'b-cut', c.auto ? '' : 'Cut')).join(''),
       texts: all('texts').map((x) => blk('texts', x, 'b-text', x.text)).join(''),
       media: all('broll').map((b) => blk('broll', b, 'b-broll', b.query)).join('') + all('memes').map((m) => blk('memes', m, 'b-meme', titleOf('memes', m))).join(''),
       zooms: all('zooms').map((z) => blk('zooms', z, 'b-zoom', `${(+z.scale || 1.5).toFixed(1)}×`)).join(''),
       caps: words().map((w) => `<i class="word" style="left:${pct(w.s)}%;width:${Math.max(0.05, pct(w.e - w.s))}%"></i>`).join('')
-        + `<div class="blk b-cap ${style.captions === false ? 'off' : ''} ${sel?.k === 'caps' ? 'sel' : ''}" data-k="caps" style="left:0;width:100%;background:transparent;cursor:pointer">${style.captions === false ? 'Captions off' : 'Word-by-word captions'}</div>`,
+        + `<div class="blk b-cap ${style.captions === false ? 'off' : ''} ${sel?.k === 'caps' ? 'sel' : ''}" data-k="caps" style="left:0;width:100%;cursor:pointer">${style.captions === false ? '<b>Off</b>' : ''}</div>`,
       sfx: all('sfx').map((s) => blk('sfx', s, 'b-sfx', s.query)).join(''),
     };
     inner.innerHTML = `<div class="ruler" id="ruler">${ticks}</div><div class="lanes">${TRACKS.map((t) => `<div class="lane ${hidden.has(t.k) ? 'hid' : ''}" data-lane="${t.k}">${lanes[t.k] || ''}</div>`).join('')}</div><div class="phd" id="phd"></div>`;
@@ -662,7 +663,7 @@ async function editorView(id) {
   };
   function undo() { if (!history.length) return toast('Nothing to undo'); future.push(snapshot()); plan = JSON.parse(history.pop()); norm(); if (sel && KIND[sel.k] && !selItem()) sel = null; changed(); paintInspector(); }
   function redo() { if (!future.length) return; history.push(snapshot()); plan = JSON.parse(future.pop()); norm(); changed(); paintInspector(); }
-  const TOOLS = { split, delete: del, text: addText, media: () => addMedia(), undo, redo, select: () => { } };
+  const TOOLS = { split, delete: del, text: addText, media: () => addMedia(), undo, redo };
   $$('[data-tool]').forEach((b) => (b.onclick = () => TOOLS[b.dataset.tool]()));
   const onKey = (e) => {
     if (e.target.closest('input, textarea, select, [contenteditable]')) return;
@@ -680,20 +681,20 @@ async function editorView(id) {
 
   // ---------- inspector
   function paintInspector() {
-    if (!plan) { insp.innerHTML = `<p class="muted" style="margin:0">Your editor is still watching the video. You can edit by hand as soon as the first edit is ready.</p>`; return; }
+    if (!plan) { insp.innerHTML = `<p class="muted" style="margin:0">You can edit by hand once the first edit is ready.</p>`; return; }
     if (!sel) {
-      insp.innerHTML = `<h3>Edit it yourself</h3><p class="muted" style="margin:0;font-size:13px;line-height:1.55">Click anything on the timeline to change it. Drag blocks to move them, drag their edges to trim. Click the ruler to move the playhead.</p>
-        <div class="hint" style="line-height:1.9"><kbd class="mono">Space</kbd> play · <kbd class="mono">⌘B</kbd> split · <kbd class="mono">⌫</kbd> delete · <kbd class="mono">T</kbd> text · <kbd class="mono">M</kbd> your media · <kbd class="mono">⌘Z</kbd> undo · <kbd class="mono">← →</kbd> one frame</div>`;
+      insp.innerHTML = `<h3>Nothing selected</h3><p class="muted">Click something on the timeline to change it. Drag it to move it, or drag its ends to trim.</p>
+        <div class="keys"><kbd>Space</kbd><span>Play or pause</span><kbd>← →</kbd><span>One frame back or forward</span><kbd>${KEY.split}</kbd><span>Split</span><kbd>${KEY.del}</kbd><span>Delete</span><kbd>T</kbd><span>Add text</span><kbd>M</kbd><span>Add media</span><kbd>${KEY.undo}</kbd><span>Undo</span></div>`;
       return;
     }
     if (sel.k === 'seg') {
-      insp.innerHTML = `<div class="head"><span class="sw" style="background:#27272A"></span><div><h3>Part of your recording</h3><span class="mono muted" style="font-size:12px">${fmt(sel.s)} → ${fmt(sel.e)} · ${(sel.e - sel.s).toFixed(1)} s</span></div></div>
+      insp.innerHTML = `<div class="head"><span class="sw"></span><div><h3>Part of your recording</h3><span class="mono muted" style="font-size:12px">${fmt(sel.s)} to ${fmt(sel.e)}, ${(sel.e - sel.s).toFixed(1)} s</span></div></div>
         <p class="muted" style="margin:0;font-size:13px">Split it at the playhead to cut out just a piece, or remove the whole part.</p>
         <div class="row"><button data-a="split">Split at playhead</button><button class="danger" data-a="remove">Remove this part</button></div>`;
       return;
     }
     if (sel.k === 'caps') {
-      insp.innerHTML = `<div class="head"><span class="sw" style="background:var(--line)"></span><div><h3>Captions</h3><span class="muted" style="font-size:12px">Word by word, from your voice</span></div></div>
+      insp.innerHTML = `<div class="head"><h3>Captions</h3></div>
         <label class="chk"><input type="checkbox" id="capOn" ${style.captions !== false ? 'checked' : ''}> Show captions</label>
         <p class="muted" style="margin:0;font-size:13px">The current word is highlighted. Cut words never show up.</p>`;
       $('#capOn').onchange = (e) => { style.captions = e.target.checked; savePlan(); paintTimeline(); updatePreview(); };
@@ -704,26 +705,25 @@ async function editorView(id) {
     const media = ['broll', 'memes', 'sfx'].includes(k);
     const q = k === 'memes' && it.kind !== 'gif' ? 'template' : 'query';
     const corner = (pos, withCenter) => `<div class="field"><span>Position</span><div class="row" style="gap:10px"><div class="corners" role="group" aria-label="Corner">${['top-left', 'top-right', 'bottom-left', 'bottom-right'].map((p) => `<button class="${(pos || '') === p ? 'on' : ''}" data-pos="${p}" aria-label="${p.replace('-', ' ')}"></button>`).join('')}</div>${withCenter ? `<button class="opt sm ${pos === 'center' || !pos ? 'on' : ''}" data-pos="center">Center</button>` : ''}</div></div>`;
-    const kbg = { cuts: 'cut', zooms: 'zoom', broll: 'broll', memes: 'meme', texts: 'text', sfx: 'sfx' }[k];
-    insp.innerHTML = `<div class="head"><span class="sw" style="${th ? `background-image:url('${esc(th)}')` : `background:var(--k-${kbg}-bg)`}"></span>
-        <div class="grow"><h3><span class="k-${k}" style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.06em;margin-right:6px">${kindLabel(k, it)}</span>${esc(titleOf(k, it))}</h3>
-        <span class="muted" style="font-size:12px">${a ? `${esc(a.provider)}${a.credit ? ' · ' + esc(a.credit) : ''}${a.page ? ` · <a href="${esc(a.page)}" target="_blank" rel="noopener">source</a>` : ''}` : (it.manual ? 'Added by you' : 'Chosen by your editor')}</span></div>
+    insp.innerHTML = `<div class="head kc-${k}"><span class="sw" style="${th ? `background-image:url('${esc(th)}')` : ''}"></span>
+        <div class="grow"><h3>${esc(titleOf(k, it))}</h3>
+        <span class="muted" style="font-size:12px">${a?.local ? `${kindLabel(k, it)}, your own file` : a ? `${kindLabel(k, it)} from ${esc(a.provider)}${a.credit && a.credit !== a.provider ? ', ' + esc(a.credit) : ''}${a.page ? ` <a href="${esc(a.page)}" target="_blank" rel="noopener">source</a>` : ''}` : kindLabel(k, it)}</span></div>
         <label class="chk" title="Use this edit"><input type="checkbox" data-f="enabled" ${on(it) ? 'checked' : ''}><span class="sr">Use this edit</span></label></div>
       ${it.reason ? `<p class="muted" style="margin:0;font-size:13px">${esc(it.reason)}</p>` : ''}
       ${k !== 'cuts' && cutsOn().some((c) => (KIND[k].range ? c.start <= it.start + 0.05 && c.end >= it.end - 0.05 : it.t > c.start && it.t < c.end)) ? `<p class="bad" style="margin:0;font-size:13px">This sits inside a part that gets cut, so it won't be in the export. Move it, or turn that cut off.</p>` : ''}
       ${KIND[k].range ? `<div class="two"><label class="field"><span>Starts at</span><input type="text" class="mono" data-f="start" value="${fmt(it.start)}"></label><label class="field"><span>Length</span><input type="text" class="mono" data-f="len" value="${(it.end - it.start).toFixed(1)} s"></label></div>`
         : `<label class="field"><span>Plays at</span><input type="text" class="mono" data-f="t" value="${fmt(it.t)}"></label>`}
-      ${k === 'zooms' ? `<label class="field"><span>Zoom · ${(+it.scale || 1.5).toFixed(2)}×</span><input type="range" min="1.1" max="2.5" step="0.05" value="${it.scale || 1.5}" data-f="scale"></label>` : ''}
+      ${k === 'zooms' ? `<label class="field"><span>Zoom: ${(+it.scale || 1.5).toFixed(2)}×</span><input type="range" min="1.1" max="2.5" step="0.05" value="${it.scale || 1.5}" data-f="scale"></label>` : ''}
       ${k === 'texts' ? `<label class="field"><span>Text</span><input type="text" id="inText" data-f="text" value="${esc(it.text)}"></label>
         <div class="field"><span>Position</span><div class="three">${['top', 'middle', 'bottom'].map((p) => `<button class="opt ${(it.position || 'top') === p ? 'on' : ''}" data-tpos="${p}">${p[0].toUpperCase() + p.slice(1)}</button>`).join('')}</div></div>
-        <label class="field"><span>Size · ${Math.round((it.size || 1) * 100)}%</span><input type="range" min="0.5" max="2" step="0.05" value="${it.size || 1}" data-f="size"></label>` : ''}
+        <label class="field"><span>Size: ${Math.round((it.size || 1) * 100)}%</span><input type="range" min="0.5" max="2" step="0.05" value="${it.size || 1}" data-f="size"></label>` : ''}
       ${k === 'broll' ? `<div class="field"><span>Layout</span><div class="two"><button class="opt ${it.mode !== 'pip' ? 'on' : ''}" data-mode="full">Full screen</button><button class="opt ${it.mode === 'pip' ? 'on' : ''}" data-mode="pip">Corner</button></div></div>
-        ${it.mode === 'pip' ? `${corner(it.position || 'top-right')}<label class="field"><span>Size · ${Math.round((it.size || 0.36) * 100)}%</span><input type="range" min="0.15" max="0.6" step="0.01" value="${it.size || 0.36}" data-f="size"></label>` : ''}` : ''}
-      ${k === 'memes' ? `${corner(it.position || 'center', true)}<label class="field"><span>Size · ${Math.round((it.size || 0.42) * 100)}%</span><input type="range" min="0.2" max="0.7" step="0.01" value="${it.size || 0.42}" data-f="size"></label>
+        ${it.mode === 'pip' ? `${corner(it.position || 'top-right')}<label class="field"><span>Size: ${Math.round((it.size || 0.36) * 100)}%</span><input type="range" min="0.15" max="0.6" step="0.01" value="${it.size || 0.36}" data-f="size"></label>` : ''}` : ''}
+      ${k === 'memes' ? `${corner(it.position || 'center', true)}<label class="field"><span>Size: ${Math.round((it.size || 0.42) * 100)}%</span><input type="range" min="0.2" max="0.7" step="0.01" value="${it.size || 0.42}" data-f="size"></label>
         ${it.kind !== 'gif' ? `<div class="two"><label class="field"><span>Top text</span><input type="text" data-f="top_text" value="${esc(it.top_text || '')}"></label><label class="field"><span>Bottom text</span><input type="text" data-f="bottom_text" value="${esc(it.bottom_text || '')}"></label></div>` : ''}` : ''}
-      ${['broll', 'memes', 'texts'].includes(k) ? `<label class="field"><span>Fade in and out · ${(it.fade ?? 0.12).toFixed(2)} s</span><input type="range" min="0" max="1" step="0.02" value="${it.fade ?? 0.12}" data-f="fade"></label>` : ''}
-      ${k === 'sfx' ? `<label class="field"><span>Volume · ${Math.round((it.volume ?? 0.5) * 100)}%</span><input type="range" min="0" max="1" step="0.05" value="${it.volume ?? 0.5}" data-f="volume"></label>${a ? `<audio controls preload="none" src="${a.local ? esc(a.url) : '/api/proxy?url=' + encodeURIComponent(a.url)}" style="width:100%;height:32px"></audio>` : ''}` : ''}
-      ${media ? `<div class="field"><span>Replace with real media</span><div class="row" style="gap:6px;flex-wrap:nowrap"><input type="text" id="q" value="${esc(it[q] || it.query || '')}" aria-label="Search for media"><button class="sm" data-a="search">Search</button></div></div>
+      ${['broll', 'memes', 'texts'].includes(k) ? `<label class="field"><span>Fade in and out: ${(it.fade ?? 0.12).toFixed(2)} s</span><input type="range" min="0" max="1" step="0.02" value="${it.fade ?? 0.12}" data-f="fade"></label>` : ''}
+      ${k === 'sfx' ? `<label class="field"><span>Volume: ${Math.round((it.volume ?? 0.5) * 100)}%</span><input type="range" min="0" max="1" step="0.05" value="${it.volume ?? 0.5}" data-f="volume"></label>${a ? `<audio controls preload="none" src="${a.local ? esc(a.url) : '/api/proxy?url=' + encodeURIComponent(a.url)}" style="width:100%;height:32px"></audio>` : ''}` : ''}
+      ${media ? `<div class="field"><span>Swap it for something else</span><div class="row" style="gap:6px;flex-wrap:nowrap"><input type="text" id="q" value="${esc(it[q] || it.query || '')}" aria-label="Search for media"><button class="sm" data-a="search">Search</button></div></div>
         ${it.candidates?.length ? `<div class="cands">${it.candidates.slice(0, 9).map((c, i) => k === 'sfx' ? `<button class="cand audio ${a && c.url === a.url ? 'on' : ''}" data-pick="${i}" title="${esc(c.title)}">${esc(c.title)}${c.duration ? ` · ${(+c.duration).toFixed(1)}s` : ''}</button>`
           : `<button class="cand ${a && c.url === a.url ? 'on' : ''}" data-pick="${i}" style="background-image:url('${esc(c.thumb || '')}')" title="${esc(c.provider + ': ' + (c.title || ''))}" aria-label="${esc(c.provider + ': ' + (c.title || ''))}"><span>${c.kind === 'video' ? '▶ ' : ''}${esc(c.provider)}</span></button>`).join('')}</div>` : ''}
         <button class="sm" data-a="own" style="align-self:flex-start">Use my own file…</button>` : ''}
@@ -736,7 +736,7 @@ async function editorView(id) {
     const it = selItem(); const f = e.target.dataset.f; if (!it || !f || e.target.type !== 'range') return;
     it[f] = +e.target.value; it.manual = true;
     const lab = e.target.closest('.field')?.querySelector('span');
-    if (lab) lab.textContent = lab.textContent.replace(/·.*$/, '· ' + (f === 'scale' ? (+e.target.value).toFixed(2) + '×' : f === 'fade' ? (+e.target.value).toFixed(2) + ' s' : Math.round(e.target.value * 100) + '%'));
+    if (lab) lab.textContent = lab.textContent.replace(/:.*$/, ': ' + (f === 'scale' ? (+e.target.value).toFixed(2) + '×' : f === 'fade' ? (+e.target.value).toFixed(2) + ' s' : Math.round(e.target.value * 100) + '%'));
     updatePreview(); if (f === 'scale') paintTimeline();
   });
   insp.addEventListener('change', (e) => {
@@ -829,6 +829,7 @@ async function editorView(id) {
   paintAll();
   if (P.job?.status === 'running') poll(P.job.id);
   else if (P.status === 'uploaded' && !P.job) runJob(`/api/projects/${id}/analyze`, {});
+  else if (!P.plan && !P.job) { P.job = { status: 'error', kind: 'analyze', error: P.error || 'Rawcut was closed before this one finished.', log: [] }; paintJob(); }
 }
 
 // ------------------------------------------------------------------ captions, memes, titles (drawn here, composited by ffmpeg)
@@ -910,36 +911,32 @@ async function composeText(x, W, H) {
 const LANGS = [['auto', 'Detect automatically'], ['en', 'English'], ['es', 'Spanish'], ['fr', 'French'], ['de', 'German'], ['pt', 'Portuguese'], ['it', 'Italian'], ['hi', 'Hindi'], ['ja', 'Japanese'], ['ko', 'Korean'], ['zh', 'Chinese'], ['ar', 'Arabic'], ['ru', 'Russian'], ['nl', 'Dutch'], ['tr', 'Turkish']];
 async function settingsView() {
   const cfg = await api('/api/config');
-  view.innerHTML = `<div class="page"><div class="set">
-    <nav class="set-nav" aria-label="Settings sections">
-      ${[['brain', 'Editing brain'], ['listen', 'Transcription'], ['media', 'Media sources'], ['style', 'Default style'], ['storage', 'Storage']].map(([k, l], i) => `<a href="#" data-go="${k}" class="${i ? '' : 'on'}">${l}</a>`).join('')}
-      <p style="margin:16px 12px 0;font-size:12px;color:var(--mute);line-height:1.5">Everything stays on this computer. Keys are only sent to the service they belong to.</p>
-    </nav>
-    <div class="set-main" id="set"><div class="card sect muted">Checking your computer…</div></div></div></div>`;
+  view.innerHTML = `<div class="page"><div class="set"><h1 style="margin-bottom:18px">Settings</h1><div id="set" class="muted">Checking this computer…</div></div></div>`;
   const st = await api('/api/status').catch(() => ({}));
   const get = (p) => p.split('.').reduce((o, k) => o?.[k], cfg);
   const field = (path, label, type = 'text', ph = '') => `<label class="field"><span>${label}</span><input type="${type}" data-path="${path}" value="${esc(get(path))}" placeholder="${esc(ph)}"></label>`;
   const select = (path, label, opts) => `<label class="field"><span>${label}</span><select data-path="${path}">${opts.map(([v, l]) => `<option value="${v}" ${get(path) === v ? 'selected' : ''}>${l}</option>`).join('')}</select></label>`;
   const L = cfg.llm;
   const provStatus = {
-    claudecode: st.claude ? ['Found on this computer', true] : ['Not installed', false],
-    codex: st.codex ? ['Found on this computer', true] : ['Not installed', false],
-    ollama: st.ollama ? [`Running · ${st.ollama.length} models`, true] : ['Not running', false],
+    claudecode: st.claude ? ['Installed', true] : ['Not installed', false],
+    codex: st.codex ? ['Installed', true] : ['Not installed', false],
+    ollama: st.ollama ? [`Running, ${st.ollama.length} model${st.ollama.length === 1 ? '' : 's'}`, true] : ['Not running', false],
     anthropic: L.anthropic.key ? ['Key added', true] : ['No key yet', false],
     openai: L.openai.key || /localhost|127\.0\.0\.1/.test(L.openai.baseUrl) ? ['Ready', true] : ['No key yet', false],
     custom: L.custom.command ? ['Set', true] : ['Not set', false],
   };
   const MEDIA = [['pexels', 'Pexels', 'Stock video', 'https://www.pexels.com/api/'], ['pixabay', 'Pixabay', 'Stock video', 'https://pixabay.com/api/docs/'], ['giphy', 'GIPHY', 'Reaction GIFs', 'https://developers.giphy.com/dashboard/'], ['freesound', 'Freesound', 'Sound effects and music', 'https://freesound.org/apiv2/apply']];
+  $('#set').classList.remove('muted');
   $('#set').innerHTML = `
-  <section class="card sect" id="s-brain">
-    <div><h2>Editing brain</h2><p>The AI that watches your recording and plans the edit. Use one you already pay for, or run one locally for free.</p></div>
-    <div class="provs" role="radiogroup" aria-label="AI provider">${Object.entries(PROVIDERS).map(([k, p]) => `<label class="prov ${L.provider === k ? 'on' : ''}"><input type="radio" name="prov" value="${k}" ${L.provider === k ? 'checked' : ''}><span><b>${p.name}</b><small>${p.sub}</small><em class="${provStatus[k][1] ? 'ok' : ''}">${provStatus[k][0]}</em></span></label>`).join('')}</div>
+  <section class="sect" id="s-brain">
+    <div class="about"><h2>AI</h2><p>Watches your video and plans the edit. Use one you already pay for, or Ollama for free.</p></div><div class="body">
+    <div class="provs" role="radiogroup" aria-label="AI provider">${Object.entries(PROVIDERS).map(([k, p]) => `<label class="prov ${L.provider === k ? 'on' : ''}"><input type="radio" name="prov" value="${k}" ${L.provider === k ? 'checked' : ''}><b>${p.name}</b><span>${p.sub}</span><em class="${provStatus[k][1] ? 'ok' : ''}">${provStatus[k][0]}</em></label>`).join('')}</div>
     <div id="provFields"></div>
-    <div class="row"><button id="testBrain">Test connection</button><span class="muted" id="testOut" style="font-size:13px"></span></div>
-    <label class="chk"><input type="checkbox" data-path="llm.vision" ${L.vision ? 'checked' : ''}> Let the AI look at frames from the video <span class="muted">(needs a model that can see images)</span></label>
-  </section>
-  <section class="card sect" id="s-listen">
-    <div><h2>Transcription</h2><p>Turns your voice into word-by-word text, so cuts never land mid-word.</p></div>
+    <div class="row"><button id="testBrain">Test connection</button><span class="muted grow" id="testOut" role="status"></span></div>
+    <label class="chk"><input type="checkbox" data-path="llm.vision" ${L.vision ? 'checked' : ''}> Let it look at frames from the video <span class="muted">(the model must support images)</span></label>
+  </div></section>
+  <section class="sect" id="s-listen">
+    <div class="about"><h2>Transcription</h2><p>Used for captions, and so cuts don't land in the middle of a word.</p></div><div class="body">
     <div class="grid3">
       ${select('transcribe.provider', 'Engine', [['auto', 'Automatic (recommended)'], ['builtin', 'Built-in Whisper'], ['local', 'whisper.cpp (faster)'], ['openai', 'Whisper API (OpenAI, Groq…)'], ['none', 'None (picture only)']])}
       ${select('transcribe.builtinModel', 'Accuracy', [['tiny', 'Fast (tiny, ~40 MB)'], ['base', 'Balanced (base, ~80 MB)'], ['small', 'Best (small, ~250 MB)']])}
@@ -947,29 +944,30 @@ async function settingsView() {
     </div>
     <p class="hint" style="margin:0">Built-in Whisper downloads its model once from Hugging Face, then works offline.</p>
     <details><summary>whisper.cpp models (optional)</summary>
-      <p class="hint">whisper-cli ${st.whisper ? '<span class="ok">found</span>' : 'not installed. macOS: <code>brew install whisper-cpp</code> · Windows/Linux: <a href="https://github.com/ggml-org/whisper.cpp/releases" target="_blank" rel="noopener">releases</a>'}</p>
+      <p class="hint">whisper-cli ${st.whisper ? '<span class="ok">found</span>' : 'not installed. On a Mac: <code>brew install whisper-cpp</code>. Windows and Linux: <a href="https://github.com/ggml-org/whisper.cpp/releases" target="_blank" rel="noopener">releases</a>'}</p>
       ${(st.models || []).map((m) => `<div class="model"><input type="radio" name="wm" data-model="${m.name}" ${cfg.transcribe.localModel === m.name ? 'checked' : ''} ${m.installed ? '' : 'disabled'} aria-label="${m.name}"><span class="grow">${m.name} <span class="muted">${m.desc}</span></span>${m.installed ? '<span class="ok">installed</span>' : `<button class="sm" data-dl="${m.name}">Download</button>`}</div>`).join('')}
     </details>
     <details><summary>Whisper API settings</summary><div class="grid3" style="margin-top:10px">${field('transcribe.openai.baseUrl', 'API base URL', 'text', 'https://api.groq.com/openai/v1')}${field('transcribe.openai.key', 'API key', 'password')}${field('transcribe.openai.model', 'Model', 'text', 'whisper-1')}</div></details>
+  </div></section>
+  <section class="sect" id="s-media">
+    <div class="about"><h2>Media</h2><p>Where b-roll, memes and sounds come from. It works without keys, but free keys find much better clips.</p></div><div class="body">
+    <div>${MEDIA.map(([k, n, what, url]) => `<div class="src"><span><b>${n}</b><small>${what}</small></span>
+        <label><span class="sr">${n} API key</span><input type="password" data-path="media.${k}" value="${esc(cfg.media[k])}" placeholder="Paste API key"></label>
+        ${cfg.media[k] ? '<span class="ok">Key added</span>' : `<a href="${url}" target="_blank" rel="noopener">Get a free key</a>`}</div>`).join('')}
+      ${[['Wikimedia Commons', 'Archive photos and video'], ['Imgflip and Openverse', 'Meme templates, Creative Commons media']].map(([n, w]) => `<div class="src"><span><b>${n}</b><small>${w}</small></span><span class="muted">No key needed</span></div>`).join('')}</div>
+  </div></section>
+  <section class="sect" id="s-style">
+    <div class="about"><h2>Editing</h2><p>The starting point for new videos. You can change it for each one.</p></div><div class="body">
+    <div class="seg" id="setInt" role="group" aria-label="How much editing" style="align-self:flex-start">${howMuch(cfg.style.intensity)}</div>
+    <div class="checks">${PARTS.map(([k, l]) => `<label class="chk"><input type="checkbox" data-path="style.${k}" ${cfg.style[k] ? 'checked' : ''}> ${l}</label>`).join('')}</div>
+    <label class="field"><span>Anything it should know?</span><textarea data-path="style.notes" rows="3" placeholder="e.g. I make coding tutorials. Keep memes rare and nerdy.">${esc(cfg.style.notes)}</textarea></label>
+  </div></section>
+  <section class="sect" id="s-storage">
+    <div class="about"><h2>Storage</h2><p>Your videos and keys stay on this computer. The AI you pick gets the transcript and a few frames.</p></div>
+    <div class="body"><span id="storeInfo" class="muted" style="overflow-wrap:anywhere">Measuring…</span>
+    <div><button id="reveal">Show in ${MAC ? 'Finder' : 'folder'}</button></div></div>
   </section>
-  <section class="card sect" id="s-media">
-    <div><h2>Media sources</h2><p>Where real b-roll, memes and sounds come from. Works without keys; free keys give much better results.</p></div>
-    <div>${MEDIA.map(([k, n, what, url]) => `<div class="src"><span class="nm"><b>${n}</b><small>${what}</small></span>
-        <label class="grow" style="min-width:200px"><span class="sr">${n} API key</span><input type="password" class="mono" data-path="media.${k}" value="${esc(cfg.media[k])}" placeholder="Paste API key"></label>
-        <span class="st ${cfg.media[k] ? 'ok' : ''}">${cfg.media[k] ? 'Connected' : 'Off'}</span><a href="${url}" target="_blank" rel="noopener" style="font-size:13px;width:110px;text-decoration:none">Get a free key</a></div>`).join('')}
-      ${[['Wikimedia Commons', 'Archive photos and video'], ['Imgflip and Openverse', 'Meme templates, Creative Commons media']].map(([n, w]) => `<div class="src"><span class="nm"><b>${n}</b><small>${w}</small></span><span class="grow muted" style="font-size:13px;min-width:200px">No key needed</span><span class="st ok">Always on</span><span style="width:110px"></span></div>`).join('')}</div>
-  </section>
-  <section class="card sect" id="s-style">
-    <div><h2>Default editing style</h2><p>Used for every new recording. You can change it per video in the editor.</p></div>
-    <div class="seg" id="setInt" role="group" aria-label="How much editing" style="align-self:flex-start">${['subtle', 'balanced', 'heavy'].map((x) => `<button data-v="${x}" class="${cfg.style.intensity === x ? 'on' : ''}">${x[0].toUpperCase() + x.slice(1)}</button>`).join('')}</div>
-    <div class="grid4">${[['removeSilence', 'Trim pauses'], ['captions', 'Captions'], ['zooms', 'Zooms'], ['broll', 'B-roll'], ['memes', 'Memes'], ['sfx', 'Sound effects'], ['music', 'Background music']].map(([k, l]) => `<label class="chk"><input type="checkbox" data-path="style.${k}" ${cfg.style[k] ? 'checked' : ''}> ${l}</label>`).join('')}</div>
-    <label class="field"><span>Notes for your editor</span><textarea data-path="style.notes" rows="3" placeholder="e.g. I make coding tutorials. Keep memes rare and nerdy.">${esc(cfg.style.notes)}</textarea></label>
-  </section>
-  <section class="card sect" id="s-storage" style="flex-direction:row;align-items:center;flex-wrap:wrap">
-    <span style="display:flex;flex-direction:column;gap:2px"><b>Storage</b><span class="muted" style="font-size:13px" id="storeInfo">Measuring…</span></span>
-    <button style="margin-left:auto" id="reveal">Show in ${/Mac/.test(navigator.platform) ? 'Finder' : 'folder'}</button>
-  </section>
-  <div class="row" style="justify-content:flex-end"><span class="muted" style="font-size:12px">ffmpeg ${st.ffmpeg?.version ? `${st.ffmpeg.bundled ? 'built in' : 'yours'} (v${st.ffmpeg.version})` : '<span class="bad">missing</span>'}</span><button class="primary" id="saveCfg">Save settings</button></div>`;
+  <div class="savebar"><button class="primary" id="saveCfg">Save</button><span class="hint">ffmpeg ${st.ffmpeg?.version ? `${st.ffmpeg.version}, ${st.ffmpeg.bundled ? 'built in' : 'your own copy'}` : '<span class="bad">is missing</span>'}</span></div>`;
 
   let prov = L.provider;
   const provFields = () => {
@@ -1005,8 +1003,7 @@ async function settingsView() {
     const out = $('#testOut'); out.textContent = `Asking ${PROVIDERS[prov].name}…`; $('#testBrain').disabled = true;
     const r = await api('/api/test-brain', { method: 'POST', body: {} }).catch((e) => ({ ok: false, error: e.message }));
     $('#testBrain').disabled = false;
-    out.innerHTML = r.ok ? `<span class="ok">Connected · replied in ${(r.ms / 1000).toFixed(1)} s. Saved.</span>` : `<span class="bad">${esc(r.error || 'Unexpected reply: ' + r.reply)}</span>`;
+    out.innerHTML = r.ok ? `<span class="ok">Works. It answered in ${(r.ms / 1000).toFixed(1)} s.</span>` : `<span class="bad">${esc(r.error || 'Unexpected reply: ' + r.reply)}</span>`;
   };
-  api('/api/storage').then((s) => { $('#storeInfo').textContent = `${s.projects} project${s.projects === 1 ? '' : 's'} · ${bytes(s.bytes)} in ${s.path}`; $('#reveal').onclick = () => (NATIVE ? NATIVE.postMessage({ cmd: 'reveal', path: s.path }) : api('/api/storage/reveal', { method: 'POST', body: {} })); }).catch(() => { $('#storeInfo').textContent = ''; });
-  $$('[data-go]').forEach((a) => (a.onclick = (e) => { e.preventDefault(); $$('[data-go]').forEach((x) => x.classList.toggle('on', x === a)); $('#s-' + a.dataset.go).scrollIntoView({ behavior: 'smooth', block: 'start' }); }));
+  api('/api/storage').then((s) => { $('#storeInfo').textContent = `${s.projects} project${s.projects === 1 ? '' : 's'}, ${bytes(s.bytes)}, in ${s.path}`; $('#reveal').onclick = () => (NATIVE ? NATIVE.postMessage({ cmd: 'reveal', path: s.path }) : api('/api/storage/reveal', { method: 'POST', body: {} })); }).catch(() => { $('#storeInfo').textContent = ''; });
 }

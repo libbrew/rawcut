@@ -38,20 +38,29 @@ app.use('/files', express.static(PROJECTS));
 // ------------------------------------------------------------------ helpers
 const jobs = new Map();
 function startJob(projectId, kind, fn) {
-  const job = { id: crypto.randomUUID().slice(0, 8), projectId, kind, status: 'running', log: [], step: '', progress: 0, error: null, started: Date.now() };
+  const job = { id: crypto.randomUUID().slice(0, 8), projectId, kind, status: 'running', log: [], step: '', progress: 0, stepProgress: null, stepStarted: Date.now(), error: null, started: Date.now() };
   jobs.set(job.id, job);
   const ctx = {
     log: (m) => { job.log.push({ t: Date.now(), m }); console.log(`[${kind}:${projectId || ''}] ${m}`); },
-    step: (s) => { job.step = s; ctx.log('▸ ' + s); },
+    step: (s) => { job.step = s; job.stepProgress = null; job.stepStarted = Date.now(); ctx.log('▸ ' + s); },
     progress: (x) => { job.progress = x; },
+    // Progress inside one slow step (0-1), mapped onto its slice of the whole job.
+    within: (from, to) => (x) => { job.stepProgress = Math.min(1, x); job.progress = from + (to - from) * job.stepProgress; },
   };
   if (projectId) { const p = loadP(projectId); p.jobId = job.id; saveP(p); }
   fn(ctx).then(() => { job.status = 'done'; job.progress = 1; })
-    .catch((e) => { job.status = 'error'; job.error = e.message; ctx.log('✖ ' + e.message); console.error(e); });
+    .catch((e) => {
+      job.status = 'error'; job.error = e.message; ctx.log('✖ ' + e.message); console.error(e);
+      if (kind === 'analyze') try { const p = loadP(projectId); p.status = 'failed'; p.error = e.message; saveP(p); } catch { }
+    });
   return job;
 }
 
-const pdir = (id) => path.join(PROJECTS, id.replace(/[^a-z0-9-]/gi, ''));
+const pdir = (id) => {
+  const safe = String(id).replace(/[^a-z0-9-]/gi, '');
+  if (!safe) throw new Error('No such project'); // never resolve to the projects folder itself
+  return path.join(PROJECTS, safe);
+};
 function loadP(id) { const p = JSON.parse(fs.readFileSync(path.join(pdir(id), 'project.json'), 'utf8')); Object.defineProperty(p, '_dir', { value: pdir(id), enumerable: false }); return p; }
 function saveP(p) { fs.writeFileSync(path.join(pdir(p.id), 'project.json'), JSON.stringify(p, null, 1)); }
 const wrap = (fn) => (req, res) => Promise.resolve(fn(req, res)).catch((e) => { console.error(e); res.status(500).json({ error: e.message }); });
@@ -135,26 +144,36 @@ app.post('/api/projects/:id/analyze', wrap(async (req, res) => {
   const style = { ...cfg.style, ...(req.body.style || {}) };
   const job = startJob(req.params.id, 'analyze', async (ctx) => {
     let p = loadP(req.params.id); const dir = p._dir;
-    p.style = style; p.status = 'analyzing'; saveP(p);
+    p.style = style; p.status = 'analyzing'; delete p.error; saveP(p);
     const src = path.join(dir, 'source.mp4');
     if (!fs.existsSync(src)) {
       ctx.step('Preparing video');
-      const info = await F.ingest(path.join(dir, p.raw), src);
+      // Written under a temporary name, so an interrupted run never leaves half a video behind.
+      const tmp = path.join(dir, 'source.part.mp4');
+      const info = await F.ingest(path.join(dir, p.raw), tmp, ctx.within(0, 0.08));
+      fs.renameSync(tmp, src);
       Object.assign(p, { duration: info.duration, width: info.width, height: info.height }); saveP(p);
     }
     ctx.progress(0.08);
-    ctx.step('Listening: transcribing speech');
-    p.transcript = await transcribe(cfg, src, dir, ctx.log);
-    ctx.log(`${p.transcript.words.length} words transcribed`); saveP(p); ctx.progress(0.25);
+    // A retry reuses the transcript unless the transcription settings changed.
+    const T = cfg.transcribe, heardWith = [T.provider, T.builtinModel, T.localModel, T.language].join('|');
+    if (p.transcript && p.heardWith === heardWith) ctx.log('Using the transcript from last time');
+    else {
+      ctx.step('Transcribing speech');
+      p.transcript = await transcribe(cfg, src, dir, ctx.log, ctx.within(0.08, 0.25));
+      p.heardWith = heardWith;
+      ctx.log(`${p.transcript.words.length} words transcribed`); saveP(p);
+    }
+    ctx.progress(0.25);
 
-    ctx.step('Listening: finding pauses');
+    ctx.step('Finding pauses');
     p.silences = await F.detectSilence(src); saveP(p);
-    ctx.step('Watching: detecting scene changes');
+    ctx.step('Finding scene changes');
     p.scenes = await F.detectScenes(src); saveP(p);
-    ctx.step('Watching: sampling frames');
+    ctx.step('Grabbing frames');
     Object.assign(p, await F.sampleFrames(src, dir, p.duration)); saveP(p); ctx.progress(0.35);
 
-    ctx.step(`Understanding the video (${cfg.llm.provider})`);
+    ctx.step('Watching the video');
     p.understanding = await understand(p, cfg, ctx.log); saveP(p);
     ctx.log('Understood: ' + (p.understanding.summary || '').slice(0, 200)); ctx.progress(0.6);
 
@@ -168,7 +187,7 @@ async function planAndSource(p, cfg, style, ctx, instruction) {
   const plan = instruction ? await revisePlan(p, cfg, style, p.plan, instruction, ctx.log) : await makePlan(p, cfg, style, ctx.log);
   ctx.log(`Plan: ${plan.cuts.length} cuts, ${plan.zooms.length} zooms, ${plan.broll.length} b-roll, ${plan.memes.length} memes, ${plan.sfx.length} sfx`);
   ctx.progress(0.8);
-  ctx.step('Finding real b-roll, memes and sound effects online');
+  ctx.step('Finding b-roll, memes and sounds');
   await resolvePlanMedia(plan, cfg, ctx.log);
   carryManual(p.plan, plan, style.protectManual !== false);
   p.plan = plan; p.style = style; p.status = 'planned';
@@ -210,7 +229,7 @@ app.post('/api/projects/:id/render', wrap(async (req, res) => {
     const work = path.join(dir, 'render'); fs.rmSync(work, { recursive: true, force: true }); fs.mkdirSync(work, { recursive: true });
     const media = path.join(dir, 'media');
 
-    ctx.step('Downloading the real media');
+    ctx.step('Downloading media');
     const assets = {};
     const byId = Object.fromEntries([...(plan.broll || []), ...(plan.memes || []), ...(plan.sfx || []), ...(plan.texts || [])].map((x) => [x.id, x]));
     const need = [...tl.overlays.map((o) => o.id), ...tl.sfx.map((s) => s.id)];
@@ -247,9 +266,9 @@ app.post('/api/projects/:id/render', wrap(async (req, res) => {
       captions = { list: path.join(cdir, 'list.txt'), stripH: caps.stripH };
     }
 
-    ctx.step('Rendering with ffmpeg');
+    ctx.step('Exporting');
     const outName = `edit_${n}.mp4`;
-    await F.render({ src: path.join(dir, 'source.mp4'), workDir: work, tl, assets, captions, outFile: path.join(dir, outName), onProgress: (x) => ctx.progress(0.05 + x * 0.95), log: ctx.log });
+    await F.render({ src: path.join(dir, 'source.mp4'), workDir: work, tl, assets, captions, outFile: path.join(dir, outName), onProgress: ctx.within(0.05, 1), log: ctx.log });
     const p2 = loadP(p.id);
     (p2.renders ||= []).push({ file: outName, created: Date.now(), duration: tl.total });
     p2.status = 'rendered'; saveP(p2);
